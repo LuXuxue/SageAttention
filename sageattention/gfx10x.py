@@ -91,6 +91,50 @@ def _get_native_ops():
     return _qattn_ops
 
 
+def _sdpa_fallback(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    tensor_layout: str,
+    is_causal: bool,
+    sm_scale: Optional[float],
+    return_lse: bool,
+    attn_mask: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Plain SDPA for head dims the RDNA3 native kernels do not implement.
+
+    The gfx10x kernels are compiled for head_dim 64 and 128 only. Raising for
+    anything else made every caller fall back itself - ComfyUI logs one ERROR per
+    attention layer (hundreds per step) before doing exactly this - so the
+    unsupported head dim is served here, silently, with the same semantics
+    (HND/NHD layout, bool/additive mask, GQA, causal, scale).
+    """
+    if return_lse:
+        raise NotImplementedError("sageattention SDPA fallback cannot return lse")
+    if tensor_layout == "HND":
+        qb, kb, vb = q, k, v
+    else:
+        qb, kb, vb = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+    mask = attn_mask
+    if mask is not None:
+        if mask.ndim == 2:
+            mask = mask.unsqueeze(0).unsqueeze(0)
+        elif mask.ndim == 3:
+            mask = mask.unsqueeze(1)
+    out = torch.nn.functional.scaled_dot_product_attention(
+        qb,
+        kb,
+        vb,
+        attn_mask=mask,
+        is_causal=bool(is_causal),
+        scale=sm_scale,
+        enable_gqa=kb.size(1) != qb.size(1),
+    )
+    if tensor_layout != "HND":
+        out = out.transpose(1, 2)
+    return out
+
+
 def gfx10x_sageattn(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -100,6 +144,7 @@ def gfx10x_sageattn(
     sm_scale: Optional[float],
     return_lse: bool,
     kwargs: dict[str, Any],
+    attn_mask: Optional[torch.Tensor] = None,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     """ROCm gfx103x / gfx110x native SageAttention path (ported from the RDNA3 fork)."""
     dtype = q.dtype
@@ -111,6 +156,9 @@ def gfx10x_sageattn(
     assert q.dtype == k.dtype == v.dtype, "All tensors must have the same dtype."
 
     headdim = q.size(-1)
+    if headdim not in (64, 128):
+        return _sdpa_fallback(q, k, v, tensor_layout, is_causal, sm_scale, return_lse,
+                              attn_mask=attn_mask)
     assert headdim in [64, 128], f"head_dim must be 64 or 128, got {headdim}."
 
     assert q.stride(-1) == 1 and k.stride(-1) == 1 and v.stride(-1) == 1, (

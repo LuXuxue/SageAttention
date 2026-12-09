@@ -166,7 +166,8 @@ def sageattn(
         
     arch = _cuda_archs[q.device.index]
     if arch.startswith("gfx103") or arch.startswith("gfx110"):
-        return gfx10x_sageattn(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, kwargs)
+        return gfx10x_sageattn(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, kwargs,
+                               attn_mask=attn_mask)
     elif arch.startswith("gfx12"):
         return gfx12_sageattn(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, kwargs)
     elif arch == "sm75":

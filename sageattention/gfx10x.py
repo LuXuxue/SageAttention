@@ -135,6 +135,33 @@ def _sdpa_fallback(
     return out
 
 
+_MASK_NOOP_CACHE: dict[tuple[int, int, str], bool] = {}
+
+
+def _mask_is_noop(mask: Optional[torch.Tensor]) -> bool:
+    """True when an additive/boolean mask blocks nothing (all zeros / all True).
+
+    The native gfx10x kernel has no attn_mask support. ComfyUI's Ideogram 4.6
+    path builds a block mask from the text padding, but the tokenizer never pads,
+    so it is all zeros; such a mask is a no-op and the native kernel is exact.
+    Any non-trivial mask must go to SDPA instead of being silently dropped.
+    """
+    if mask is None:
+        return True
+    key = (mask.data_ptr(), mask.numel(), str(mask.dtype))
+    cached = _MASK_NOOP_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if mask.dtype == torch.bool:
+        trivial = bool(mask.all())
+    else:
+        trivial = bool((mask == 0).all())
+    if len(_MASK_NOOP_CACHE) > 64:
+        _MASK_NOOP_CACHE.clear()
+    _MASK_NOOP_CACHE[key] = trivial
+    return trivial
+
+
 def gfx10x_sageattn(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -157,9 +184,12 @@ def gfx10x_sageattn(
 
     headdim = q.size(-1)
     if headdim not in (64, 128):
-        return _sdpa_fallback(q, k, v, tensor_layout, is_causal, sm_scale, return_lse,
-                              attn_mask=attn_mask)
-    assert headdim in [64, 128], f"head_dim must be 64 or 128, got {headdim}."
+        native_ok = (headdim == 256 and os.getenv("SAGEATTN_NATIVE_256", "1") != "0"
+                     and tensor_layout == "HND" and _mask_is_noop(attn_mask))
+        if not native_ok:
+            return _sdpa_fallback(q, k, v, tensor_layout, is_causal, sm_scale, return_lse,
+                                  attn_mask=attn_mask)
+    assert headdim in [64, 128, 256], f"head_dim must be 64, 128 or 256, got {headdim}."
 
     assert q.stride(-1) == 1 and k.stride(-1) == 1 and v.stride(-1) == 1, (
         "Last dim of qkv must be contiguous."
@@ -259,6 +289,11 @@ def gfx10x_sageattn(
                 use_direct = (kv_len_actual <= int(os.getenv("SAGEATTN_DIRECT_THRESHOLD_D128_CROSS", str(d128_cross)) or d128_cross))
             else:
                 use_direct = (kv_len_actual <= thr_d128)
+
+    # head_dim 256 has no direct fp16/bf16 kernel instantiation yet; the int8 QK
+    # path (quant prepass + D=256 attention template) is the native route.
+    if headdim == 256:
+        use_direct = False
 
     if use_direct:
         # V is handed directly to v_transpose: bf16 is converted to fp16 inside the

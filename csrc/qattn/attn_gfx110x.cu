@@ -1779,9 +1779,11 @@ std::vector<Tensor> quant_qk_int8_gfx110x(
 
     if (query.scalar_type() == ScalarType::Half) {
         if (head_dim == 64) { LAUNCH_QUANT_DISPATCH(64, __half); }
+        else if (head_dim == 256) { LAUNCH_QUANT_DISPATCH(256, __half); }
         else { LAUNCH_QUANT_DISPATCH(128, __half); }
     } else {
         if (head_dim == 64) { LAUNCH_QUANT_DISPATCH(64, __hip_bfloat16); }
+        else if (head_dim == 256) { LAUNCH_QUANT_DISPATCH(256, __hip_bfloat16); }
         else { LAUNCH_QUANT_DISPATCH(128, __hip_bfloat16); }
     }
     #undef LAUNCH_QUANT_DISPATCH
@@ -2000,6 +2002,9 @@ Tensor qk_int8_sv_bf16_attn_gfx110x_t(
                     if (is_causal) { LAUNCH_ATTN_T(64, true, 64, 32, VT, OT, wpe_sel); } \
                     else { LAUNCH_ATTN_T(64, false, 64, 32, VT, OT, wpe_sel); } \
                 } \
+            } else if (head_dim == 256) { \
+                if (is_causal) { LAUNCH_ATTN_T(256, true, 64, 32, VT, OT, 1); } \
+                else { LAUNCH_ATTN_T(256, false, 64, 32, VT, OT, 1); } \
             } else { \
                 const int wpe128 = (wpe_sel == 1) ? 2 : wpe_sel; \
                 if (use_bm128_d128) { \

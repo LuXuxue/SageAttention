@@ -165,8 +165,17 @@ def sageattn(
     """
         
     arch = _cuda_archs[q.device.index]
+    if attn_mask is not None and not (arch.startswith("gfx103") or arch.startswith("gfx110")):
+        # Only the gfx10x path plumbs a mask (native kernels fall back to SDPA
+        # when it blocks anything). Every other backend here takes no mask and
+        # would silently compute unmasked attention, so fail loudly instead.
+        raise NotImplementedError(
+            f"sageattn: attn_mask is only supported on the gfx10x (RDNA2/RDNA3) path, "
+            f"not on {arch}"
+        )
     if arch.startswith("gfx103") or arch.startswith("gfx110"):
-        return gfx10x_sageattn(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, kwargs)
+        return gfx10x_sageattn(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, kwargs,
+                               attn_mask=attn_mask)
     elif arch.startswith("gfx12"):
         return gfx12_sageattn(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, kwargs)
     elif arch == "sm75":

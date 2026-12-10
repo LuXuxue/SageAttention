@@ -15,6 +15,7 @@ limitations under the License.
 """
 
 import os
+import weakref
 from typing import Any, Optional, Tuple, Union
 
 import torch
@@ -135,7 +136,7 @@ def _sdpa_fallback(
     return out
 
 
-_MASK_NOOP_CACHE: dict[tuple[int, int, str], bool] = {}
+_MASK_NOOP_CACHE: dict[tuple[int, int, int, str], tuple["weakref.ref", bool]] = {}
 
 
 def _mask_is_noop(mask: Optional[torch.Tensor]) -> bool:
@@ -145,20 +146,26 @@ def _mask_is_noop(mask: Optional[torch.Tensor]) -> bool:
     path builds a block mask from the text padding, but the tokenizer never pads,
     so it is all zeros; such a mask is a no-op and the native kernel is exact.
     Any non-trivial mask must go to SDPA instead of being silently dropped.
+
+    The cache is keyed on the mask's identity and ``_version`` and holds a weak
+    reference that is verified on every hit: keying on ``data_ptr()`` alone is
+    unsafe, because the caching allocator hands the same address to the next
+    mask of the same size, so a stale "noop" verdict would silently drop a mask
+    that does block something.
     """
     if mask is None:
         return True
-    key = (mask.data_ptr(), mask.numel(), str(mask.dtype))
-    cached = _MASK_NOOP_CACHE.get(key)
-    if cached is not None:
-        return cached
+    key = (id(mask), mask.numel(), mask._version, str(mask.dtype))
+    hit = _MASK_NOOP_CACHE.get(key)
+    if hit is not None and hit[0]() is mask:
+        return hit[1]
     if mask.dtype == torch.bool:
         trivial = bool(mask.all())
     else:
         trivial = bool((mask == 0).all())
     if len(_MASK_NOOP_CACHE) > 64:
         _MASK_NOOP_CACHE.clear()
-    _MASK_NOOP_CACHE[key] = trivial
+    _MASK_NOOP_CACHE[key] = (weakref.ref(mask), trivial)
     return trivial
 
 

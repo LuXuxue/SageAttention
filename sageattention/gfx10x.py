@@ -25,6 +25,15 @@ import torch
 #   SAGEATTN_BACKEND=triton - Triton autotune kernel (upstream Triton path)
 _BACKEND = os.getenv("SAGEATTN_BACKEND", "native").lower()
 
+# torch >= 2.5 takes enable_gqa on SDPA; older builds expand k/v instead.
+try:
+    import inspect as _inspect
+    _SDPA_HAS_GQA = "enable_gqa" in _inspect.signature(
+        torch.nn.functional.scaled_dot_product_attention
+    ).parameters
+except Exception:  # pragma: no cover - defensive
+    _SDPA_HAS_GQA = False
+
 # The two native extensions (_qattn_gfx110x / _qattn_gfx103x) are registered
 # under separate torch.ops namespaces, so unlike the downstream fork both can
 # be built into the same wheel without schema clashes. We still lazily import
@@ -122,21 +131,42 @@ def _sdpa_fallback(
             mask = mask.unsqueeze(0).unsqueeze(0)
         elif mask.ndim == 3:
             mask = mask.unsqueeze(1)
-    out = torch.nn.functional.scaled_dot_product_attention(
-        qb,
-        kb,
-        vb,
-        attn_mask=mask,
-        is_causal=bool(is_causal),
-        scale=sm_scale,
-        enable_gqa=kb.size(1) != qb.size(1),
-    )
+    causal = bool(is_causal)
+    if causal and mask is not None:
+        # SDPA refuses is_causal together with an explicit mask. Fold the causal
+        # constraint into the mask (top-left aligned, which is what
+        # is_causal=True means) instead of dropping either one.
+        rows, cols = mask.shape[-2], mask.shape[-1]
+        tril = torch.ones(rows, cols, dtype=torch.bool, device=mask.device).tril(0)
+        if mask.dtype == torch.bool:
+            mask = mask & tril
+        else:
+            mask = mask.masked_fill(~tril, float("-inf"))
+        causal = False
+    gqa = kb.size(1) != qb.size(1)
+    if gqa and not _SDPA_HAS_GQA:
+        # torch < 2.5 has no enable_gqa: expand instead, same numerics.
+        rep = qb.size(1) // kb.size(1)
+        kb = kb.repeat_interleave(rep, dim=1)
+        vb = vb.repeat_interleave(rep, dim=1)
+        gqa = False
+    kwargs = {"attn_mask": mask, "is_causal": causal, "scale": sm_scale}
+    if _SDPA_HAS_GQA:
+        kwargs["enable_gqa"] = gqa
+    out = torch.nn.functional.scaled_dot_product_attention(qb, kb, vb, **kwargs)
     if tensor_layout != "HND":
         out = out.transpose(1, 2)
     return out
 
 
 _MASK_NOOP_CACHE: dict[tuple[int, int, int, str], tuple["weakref.ref", bool]] = {}
+
+
+def _mask_allows_all(mask: torch.Tensor) -> bool:
+    """The uncached no-op test: all-True bool, or all-zero additive."""
+    if mask.dtype == torch.bool:
+        return bool(mask.all())
+    return bool((mask == 0).all())
 
 
 def _mask_is_noop(mask: Optional[torch.Tensor]) -> bool:
@@ -152,17 +182,20 @@ def _mask_is_noop(mask: Optional[torch.Tensor]) -> bool:
     unsafe, because the caching allocator hands the same address to the next
     mask of the same size, so a stale "noop" verdict would silently drop a mask
     that does block something.
+
+    Inference tensors are never cached: they do not track ``_version`` at all
+    (reading ``mask._version`` raises) and in-place edits under
+    ``torch.inference_mode()`` would not bump it, so there is nothing to key on.
     """
     if mask is None:
         return True
+    if mask.is_inference():
+        return _mask_allows_all(mask)
     key = (id(mask), mask.numel(), mask._version, str(mask.dtype))
     hit = _MASK_NOOP_CACHE.get(key)
     if hit is not None and hit[0]() is mask:
         return hit[1]
-    if mask.dtype == torch.bool:
-        trivial = bool(mask.all())
-    else:
-        trivial = bool((mask == 0).all())
+    trivial = _mask_allows_all(mask)
     if len(_MASK_NOOP_CACHE) > 64:
         _MASK_NOOP_CACHE.clear()
     _MASK_NOOP_CACHE[key] = (weakref.ref(mask), trivial)
@@ -190,9 +223,21 @@ def gfx10x_sageattn(
     assert q.dtype == k.dtype == v.dtype, "All tensors must have the same dtype."
 
     headdim = q.size(-1)
+    # No native kernel can apply a mask and the triton path does not take one, so
+    # a mask that blocks anything is served by SDPA for EVERY head dim. This check
+    # used to live inside the `headdim not in (64, 128)` branch, which silently
+    # dropped masks on the two head dims that are actually used.
+    if attn_mask is not None and not _mask_is_noop(attn_mask):
+        return _sdpa_fallback(q, k, v, tensor_layout, is_causal, sm_scale, return_lse,
+                              attn_mask=attn_mask)
     if headdim not in (64, 128):
-        native_ok = (headdim == 256 and os.getenv("SAGEATTN_NATIVE_256", "1") != "0"
-                     and tensor_layout == "HND" and _mask_is_noop(attn_mask))
+        # 256 has a native route, but only on the gfx110x extension: the gfx103x
+        # build has no HeadDim=256 instantiation and its catch-all would run the
+        # D128 kernel on 256-wide data.
+        native_ok = (headdim == 256
+                     and os.getenv("SAGEATTN_NATIVE_256", "1") != "0"
+                     and tensor_layout == "HND"
+                     and _detect_gfx_arch() == "gfx110x")
         if not native_ok:
             return _sdpa_fallback(q, k, v, tensor_layout, is_causal, sm_scale, return_lse,
                                   attn_mask=attn_mask)

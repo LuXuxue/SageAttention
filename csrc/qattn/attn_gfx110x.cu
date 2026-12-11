@@ -26,6 +26,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <optional>
+#include <stdexcept>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -68,9 +70,12 @@ bool arch_is_gfx1103(int32_t device_index) {
     if (device_index < 0 || device_index >= kMaxDevices) return false;
     if (!known[device_index]) {
         hipDeviceProp_t prop{};
-        if (hipGetDeviceProperties(&prop, device_index) == hipSuccess) {
-            value[device_index] = std::strncmp(prop.gcnArchName, "gfx1103", 7) == 0;
-        }
+        // Only cache a definite answer: a failed query must not pin this device
+        // to the generic path for the rest of the process.  The unsynchronised
+        // store is benign - a racing thread either recomputes the same value or
+        // observes the (conservative) previous one.
+        if (hipGetDeviceProperties(&prop, device_index) != hipSuccess) return false;
+        value[device_index] = std::strncmp(prop.gcnArchName, "gfx1103", 7) == 0;
         known[device_index] = true;
     }
     return value[device_index];
@@ -1731,7 +1736,15 @@ std::vector<Tensor> quant_qk_int8_gfx110x(
 
     dim3 block(256);
 
-    const int blk_sel = getenv("SAGEATTN_QUANT_BLK") ? atoi(getenv("SAGEATTN_QUANT_BLK")) : 1;
+    const int blk_sel = getenv("SAGEATTN_QUANT_BLK") ? atoi(getenv("SAGEATTN_QUANT_BLK"))
+                        // 128x64 rows is the D64/D128 default, but at head_dim
+                        // 256 its 128-row tile puts 8 pack-pairs (16 packs, 128
+                        // elements) on every thread, 4096 packs per block, and
+                        // spills 336-416 B of scratch.  64x32 does not spill,
+                        // produces bit-identical int8 q/k and scales, and is
+                        // 1.0-2.2x faster depending on shape (largest on
+                        // short-KV cross-attention).
+                        : (head_dim == 256 ? 64 : 1);
     constexpr int BLK_Q64 = 128;
     constexpr int BLK_K64 = 64;
     constexpr int BLK_Q128 = 64;
@@ -1780,11 +1793,13 @@ std::vector<Tensor> quant_qk_int8_gfx110x(
     if (query.scalar_type() == ScalarType::Half) {
         if (head_dim == 64) { LAUNCH_QUANT_DISPATCH(64, __half); }
         else if (head_dim == 256) { LAUNCH_QUANT_DISPATCH(256, __half); }
-        else { LAUNCH_QUANT_DISPATCH(128, __half); }
+        else if (head_dim == 128) { LAUNCH_QUANT_DISPATCH(128, __half); }
+        else { throw std::runtime_error("quant_qk_int8: unsupported head_dim " + std::to_string(head_dim)); }
     } else {
         if (head_dim == 64) { LAUNCH_QUANT_DISPATCH(64, __hip_bfloat16); }
         else if (head_dim == 256) { LAUNCH_QUANT_DISPATCH(256, __hip_bfloat16); }
-        else { LAUNCH_QUANT_DISPATCH(128, __hip_bfloat16); }
+        else if (head_dim == 128) { LAUNCH_QUANT_DISPATCH(128, __hip_bfloat16); }
+        else { throw std::runtime_error("quant_qk_int8: unsupported head_dim " + std::to_string(head_dim)); }
     }
     #undef LAUNCH_QUANT_DISPATCH
     #undef LAUNCH_QUANT
@@ -1956,6 +1971,42 @@ Tensor qk_int8_sv_bf16_attn_gfx110x_t(
 
     const bool out_is_bf16 = (output.scalar_type() == ScalarType::BFloat16);
 
+    // head_dim 256 has a single kernel flavour (wpe1) and is tuned per arch, so it
+    // gets its own launcher: LAUNCH_ATTN_T would also instantiate the unused
+    // wpe2/wpe4 D256 kernels (~90 KB of code) because it references all three.
+    //
+    // Tile choice, from the kernel descriptor's private-segment size (the spill)
+    // and gfx1103 (Radeon 780M, batch 1, h=18, fp16, ns per q*k*d element):
+    //   BM64/BN32  spill 436 B   1.000x   <- upstream gfx1101 default
+    //   BM64/BN16  spill  84 B   1.20x
+    //   BM128/BN16 spill   0 B   1.95x
+    //   BM128/BN32 spill   0 B   1.95x   (causal 3.2x, N=4096)
+    //   BM128/BN64 spill 420 B   1.65x
+    // BM128/BN32 is the only measured tile that both spills nothing and keeps
+    // BN at 32; BN16 ties within 2%, so gfx1103 keeps BN32.  dGPUs keep the
+    // upstream tiles: those were tuned on a 60 CU gfx1101 and BM128/BN32 is
+    // untested there.  The SAGEATTN_INT8_BM/BN/WPE knobs only drive the D64/D128
+    // dispatch; D256 has one tile per arch.
+    #define LAUNCH_ATTN_D256(CAUSAL, BM, BN, VTYPE, OTYPE) \
+        do { \
+            dim3 block(BM / 16 * 32); \
+            dim3 grid((qo_len + BM - 1) / BM, q_heads, batch); \
+            attn_kernel_wpe1_t<256, CAUSAL, BM, BN, VTYPE, OTYPE><<<grid, block, 0, stream>>>( \
+                reinterpret_cast<const int8_t*>(query.data_ptr()), \
+                reinterpret_cast<const int8_t*>(key.data_ptr()), \
+                reinterpret_cast<const VTYPE*>(value.data_ptr()), \
+                output.data_ptr(), \
+                reinterpret_cast<const float*>(q_scale.data_ptr()), \
+                reinterpret_cast<const float*>(k_scale.data_ptr()), \
+                batch, qo_len, kv_len, q_heads, kv_heads, \
+                q_stride_b, q_stride_n, q_stride_h, \
+                k_stride_b, k_stride_n, k_stride_h, \
+                v_stride_b, v_stride_n, v_stride_h, \
+                o_stride_b, o_stride_n, o_stride_h, \
+                qs_stride_b, qs_stride_h, ks_stride_b, ks_stride_h, \
+                static_cast<int>(tensor_layout)); \
+        } while(0)
+
     #define LAUNCH_ATTN_ALL(VT, OT) \
         do { \
             if (head_dim == 64) { \
@@ -2003,9 +2054,14 @@ Tensor qk_int8_sv_bf16_attn_gfx110x_t(
                     else { LAUNCH_ATTN_T(64, false, 64, 32, VT, OT, wpe_sel); } \
                 } \
             } else if (head_dim == 256) { \
-                if (is_causal) { LAUNCH_ATTN_T(256, true, 64, 32, VT, OT, 1); } \
-                else { LAUNCH_ATTN_T(256, false, 64, 32, VT, OT, 1); } \
-            } else { \
+                if (arch_is_gfx1103(dev_index)) { \
+                    if (is_causal) { LAUNCH_ATTN_D256(true, 128, 32, VT, OT); } \
+                    else { LAUNCH_ATTN_D256(false, 128, 32, VT, OT); } \
+                } else { \
+                    if (is_causal) { LAUNCH_ATTN_D256(true, 64, 32, VT, OT); } \
+                    else { LAUNCH_ATTN_D256(false, 64, 32, VT, OT); } \
+                } \
+            } else if (head_dim == 128) { \
                 const int wpe128 = (wpe_sel == 1) ? 2 : wpe_sel; \
                 if (use_bm128_d128) { \
                     if (is_causal) { LAUNCH_ATTN_T(128, true, 128, 64, VT, OT, wpe128); } \
@@ -2023,12 +2079,15 @@ Tensor qk_int8_sv_bf16_attn_gfx110x_t(
                     if (is_causal) { LAUNCH_ATTN_T(128, true, 64, 64, VT, OT, wpe128); } \
                     else { LAUNCH_ATTN_T(128, false, 64, 64, VT, OT, wpe128); } \
                 } \
+            } else { \
+                throw std::runtime_error("qk_int8_sv_bf16_attn_t: unsupported head_dim " + std::to_string(head_dim)); \
             } \
         } while(0)
 
     if (out_is_bf16) { LAUNCH_ATTN_ALL(__half, __hip_bfloat16); }
     else { LAUNCH_ATTN_ALL(__half, __half); }
     #undef LAUNCH_ATTN_ALL
+    #undef LAUNCH_ATTN_D256
     #undef LAUNCH_ATTN_T
 
     return output;

@@ -49,7 +49,7 @@ from .gfx12 import (
     gfx12_sageattn,
     sageattn_qk_int8_pv_gfx12_native,
 )
-from .gfx10x import gfx10x_sageattn
+from .gfx10x import gfx10x_sageattn, _mask_is_noop
 
 from .quant import per_block_int8 as per_block_int8_cuda
 from .quant import per_warp_int8 as per_warp_int8_cuda
@@ -138,6 +138,17 @@ def sageattn(
         Whether to apply causal mask to the attention matrix. Only applicable when qo_len == kv_len.
         Default: False.
 
+    attn_mask : Optional[torch.Tensor]
+        Optional boolean (True = keep) or additive mask, broadcastable to
+        ``[batch_size, num_qo_heads, qo_len, kv_len]``.  Default: None.
+        A bool or floating-point mask that blocks nothing is ignored; other
+        dtypes are rejected.  Otherwise the gfx10x path hands
+        the call to the triton kernel when that backend is selected and can
+        serve it (head dim 64/128, non-causal), and to PyTorch SDPA in every
+        other case (the native kernels take no mask).  On the other backends a
+        real mask raises ``NotImplementedError`` rather than being silently
+        ignored.
+
     sm_scale : Optional[float]
         The scale used in softmax, if not provided, will be set to ``1.0 / sqrt(head_dim)``.
 
@@ -162,6 +173,17 @@ def sageattn(
     - ``num_qo_heads`` must be divisible by ``num_kv_heads``.
     - The tensors `q`, `k`, and `v` must have the dtype ``torch.float16`` or ``torch.bfloat16``
     - All tensors must be on the same cuda device.
+    - A masked call cannot report ``return_lse`` on the gfx10x path except through
+      the triton backend: the SDPA fallback that serves the native mask cases has
+      no lse output, so ``return_lse=True`` with such a mask raises
+      ``NotImplementedError``.
+    - The gfx10x native kernels have no lse output either, so on that backend
+      ``return_lse=True`` raises ``NotImplementedError`` (it used to return an
+      all-zero tensor).  Select the triton backend when an lse is needed.
+    - A real mask on gfx10x is served by PyTorch SDPA.  On ROCm, exporting
+      ``TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1`` lets SDPA use its AOTriton
+      flash kernel; without it SDPA falls back to the math kernel, which is
+      roughly an order of magnitude slower (measured with D128, N=2048).
     """
         
     arch = _cuda_archs[q.device.index]
@@ -169,10 +191,16 @@ def sageattn(
         # Only the gfx10x path plumbs a mask (native kernels fall back to SDPA
         # when it blocks anything). Every other backend here takes no mask and
         # would silently compute unmasked attention, so fail loudly instead.
-        raise NotImplementedError(
-            f"sageattn: attn_mask is only supported on the gfx10x (RDNA2/RDNA3) path, "
-            f"not on {arch}"
-        )
+        #
+        # A mask that blocks nothing is exempt: ComfyUI builds one from the text
+        # padding on every layer and a no-op mask is exactly equivalent to no
+        # mask, so raising turned those layers into PyTorch attention plus one
+        # ERROR log per layer per step for a result identical to the native one.
+        if not _mask_is_noop(attn_mask):
+            raise NotImplementedError(
+                f"sageattn: attn_mask is only supported on the gfx10x (RDNA2/RDNA3) path, "
+                f"not on {arch}"
+            )
     if arch.startswith("gfx103") or arch.startswith("gfx110"):
         return gfx10x_sageattn(q, k, v, tensor_layout, is_causal, sm_scale, return_lse, kwargs,
                                attn_mask=attn_mask)

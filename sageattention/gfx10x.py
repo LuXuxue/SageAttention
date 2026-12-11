@@ -345,10 +345,6 @@ def gfx10x_sageattn(
             "Use SAGEATTN_BACKEND=triton for return_lse=True."
         )
 
-    assert q.stride(-1) == 1 and k.stride(-1) == 1 and v.stride(-1) == 1, (
-        "Last dim of qkv must be contiguous."
-    )
-
     input_dtype = dtype
     if dtype == torch.float32:
         v = v.to(torch.float16)
@@ -356,17 +352,23 @@ def gfx10x_sageattn(
         k = k.to(torch.float16)
         dtype = torch.float16
 
-    ops = _get_native_ops()
+    # The native kernels need head_dim contiguous, and the 16 B vector write-back
+    # needs q's batch/head/seq strides to be multiples of 8 halfs.  Callers pass
+    # permuted/sliced views legitimately (Ace Music Flash hands in a transposed
+    # qkv), so normalise here instead of raising: one copy per call, and only when
+    # the layout is not already usable.  Contiguous tensors never take a copy, and
+    # the SDPA/triton routes above keep the caller's view.  The fp32 cast runs
+    # first: it already writes a fresh buffer (contiguous, or stride-preserving
+    # for a dense permuted view, where every outer stride is a multiple of the
+    # head dim), so an fp32 input is copied at most once.
+    if (q.stride(-1) != 1 or q.stride(0) % 8 or q.stride(1) % 8 or q.stride(2) % 8
+            or k.stride(-1) != 1 or v.stride(-1) != 1):
+        q = q.contiguous() if (q.stride(-1) != 1 or q.stride(0) % 8
+                               or q.stride(1) % 8 or q.stride(2) % 8) else q
+        k = k.contiguous() if k.stride(-1) != 1 else k
+        v = v.contiguous() if v.stride(-1) != 1 else v
 
-    # Write-back uses 16B vector stores (head_dim is always a multiple of 8), so
-    # q's batch/head/seq strides must be multiples of 8 halfs. Non-contiguous q
-    # (permute/slice) would cause misaligned 16B stores (UB). k/v only need the
-    # head_dim stride == 1 (asserted above).
-    assert q.stride(0) % 8 == 0 and q.stride(1) % 8 == 0 and q.stride(2) % 8 == 0, (
-        "native backend requires q strides that are multiples of 8 halfs "
-        "(16B aligned write-back). "
-        f"Got strides={q.stride()}. Use contiguous tensors."
-    )
+    ops = _get_native_ops()
 
     layout_code = 1 if tensor_layout == "HND" else 0
 

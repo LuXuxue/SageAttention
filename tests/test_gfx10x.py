@@ -215,6 +215,66 @@ def test_native_return_lse_raises():
         raise AssertionError(f"expected NotImplementedError for native return_lse, d={d}")
 
 
+def test_noncontiguous_native_inputs():
+    """Permuted/sliced views are normalised, not rejected (Ace Music Flash)."""
+    # Head-dim-strided views: the native kernel needs stride(-1) == 1.
+    bq = torch.randn(2, 4, 96, 128, device="cuda", dtype=torch.float16)
+    bk = torch.randn(2, 4, 128, 128, device="cuda", dtype=torch.float16)
+    bv = torch.randn(2, 4, 128, 128, device="cuda", dtype=torch.float16)
+    q, k, v = bq[..., ::2], bk[..., ::2], bv[..., ::2]
+    out = sageattn(q, k, v, tensor_layout="HND")
+    assert out.is_contiguous()
+    assert rel(out, ref_attention(q, k, v)) < 2e-2
+
+    # NHD views of an HND base: head dim contiguous, sequence/head strides
+    # permuted.  These are the tensors Ace Music Flash passes.
+    hq = torch.randn(2, 4, 128, 64, device="cuda", dtype=torch.float16)
+    hk = torch.randn(2, 4, 128, 64, device="cuda", dtype=torch.float16)
+    hv = torch.randn(2, 4, 128, 64, device="cuda", dtype=torch.float16)
+    out_n = sageattn(hq.transpose(1, 2), hk.transpose(1, 2), hv.transpose(1, 2),
+                     tensor_layout="NHD")
+    assert rel(out_n.transpose(1, 2), ref_attention(hq, hk, hv)) < 2e-2
+
+    # NHD view with a strided head dim: copied to an NHD-contiguous buffer.
+    gq = torch.randn(2, 4, 128, 128, device="cuda", dtype=torch.float16)
+    gk = torch.randn(2, 4, 128, 128, device="cuda", dtype=torch.float16)
+    gv = torch.randn(2, 4, 128, 128, device="cuda", dtype=torch.float16)
+    qs, ks, vs = (gq.transpose(1, 2)[..., ::2], gk.transpose(1, 2)[..., ::2],
+                  gv.transpose(1, 2)[..., ::2])
+    out_s = sageattn(qs, ks, vs, tensor_layout="NHD")
+    assert out_s.is_contiguous()
+    assert rel(out_s.transpose(1, 2),
+               ref_attention(gq[..., ::2], gk[..., ::2], gv[..., ::2])) < 2e-2
+
+    # fp32 + strided head dim: the dtype cast copies first, so the normalisation
+    # must look at the cast tensor rather than the original view.
+    fq = torch.randn(1, 4, 64, 128, device="cuda", dtype=torch.float32)[..., ::2]
+    fk = torch.randn(1, 4, 64, 128, device="cuda", dtype=torch.float32)[..., ::2]
+    fv = torch.randn(1, 4, 64, 128, device="cuda", dtype=torch.float32)[..., ::2]
+    out_f = sageattn(fq, fk, fv, tensor_layout="HND")
+    assert out_f.dtype == torch.float32
+    assert rel(out_f, ref_attention(fq, fk, fv)) < 5e-2
+
+    # Head dim contiguous but q's batch stride is not a multiple of 8 halfs
+    # (4*65*71 % 8 == 4), so the 16 B write-back needs a copy of q.
+    base = torch.randn(2, 4, 65, 71, device="cuda", dtype=torch.float16)
+    qa = base[..., 7:]
+    assert qa.stride(-1) == 1 and qa.stride(0) % 8 != 0
+    ka = torch.randn(2, 4, 65, 64, device="cuda", dtype=torch.float16)
+    va = torch.randn(2, 4, 65, 64, device="cuda", dtype=torch.float16)
+    out_a = sageattn(qa, ka, va, tensor_layout="HND")
+    assert rel(out_a, ref_attention(qa, ka, va)) < 2e-2
+
+    if ARCH == "gfx110x":
+        # head_dim 256 goes through the new native route with the same copy.
+        bq = torch.randn(1, 4, 96, 512, device="cuda", dtype=torch.float16)
+        bk = torch.randn(1, 4, 128, 512, device="cuda", dtype=torch.float16)
+        bv = torch.randn(1, 4, 128, 512, device="cuda", dtype=torch.float16)
+        q2, k2, v2 = bq[..., ::2], bk[..., ::2], bv[..., ::2]
+        out2 = sageattn(q2, k2, v2, tensor_layout="HND")
+        assert rel(out2, ref_attention(q2, k2, v2)) < 5e-2
+
+
 def test_nhd_fallback_is_contiguous():
     """The fallback must return the same layout as the native path (not a view)."""
     q, k, v = _qkv(1, 4, 128, 64)

@@ -243,10 +243,18 @@ def gfx10x_sageattn(
                                   attn_mask=attn_mask)
     assert headdim in [64, 128, 256], f"head_dim must be 64, 128 or 256, got {headdim}."
 
-    assert q.stride(-1) == 1 and k.stride(-1) == 1 and v.stride(-1) == 1, (
-        "Last dim of qkv must be contiguous."
-    )
-
+    # The native kernels need head_dim contiguous, and the 16 B vector write-back
+    # needs q's batch/head/seq strides to be multiples of 8 halfs. Callers pass
+    # permuted/sliced views legitimately (Ace Music Flash hands in a transposed
+    # qkv), so normalise here instead of raising: one copy per call, and only when
+    # the layout is not already usable. Contiguous tensors never take a copy.
+    if (q.stride(-1) != 1 or q.stride(0) % 8 or q.stride(1) % 8 or q.stride(2) % 8
+            or k.stride(-1) != 1 or v.stride(-1) != 1):
+        q = q.contiguous() if (q.stride(-1) != 1 or q.stride(0) % 8
+                               or q.stride(1) % 8 or q.stride(2) % 8) else q
+        k = k.contiguous() if k.stride(-1) != 1 else k
+        v = v.contiguous() if v.stride(-1) != 1 else v
+    
     if sm_scale is None:
         sm_scale = headdim ** -0.5
 
@@ -270,15 +278,8 @@ def gfx10x_sageattn(
 
     ops = _get_native_ops()
 
-    # Write-back uses 16B vector stores (head_dim is always a multiple of 8), so
-    # q's batch/head/seq strides must be multiples of 8 halfs. Non-contiguous q
-    # (permute/slice) would cause misaligned 16B stores (UB). k/v only need the
-    # head_dim stride == 1 (asserted above).
-    assert q.stride(0) % 8 == 0 and q.stride(1) % 8 == 0 and q.stride(2) % 8 == 0, (
-        "native backend requires q strides that are multiples of 8 halfs "
-        "(16B aligned write-back). "
-        f"Got strides={q.stride()}. Use contiguous tensors."
-    )
+    # Layout was normalised above (contiguous q/k/v when a caller passed a view),
+    # so the 16 B write-back alignment assert that used to live here is gone.
 
     layout_code = 1 if tensor_layout == "HND" else 0
 

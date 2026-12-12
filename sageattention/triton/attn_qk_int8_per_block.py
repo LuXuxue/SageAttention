@@ -37,6 +37,14 @@ def _attn_fwd_inner(acc, l_i, m_i, q, q_scale, qo_len, kv_len,
                     skip = True
             else:
                 mask_block = tl.load(mask_ptrs + start_n * stride_maskn, mask=(offs_m[:, None] < qo_len) & (offs_n[None, :] < kv_len - start_n), other=-1.0e6)
+                # An additive mask (a padding mask is the common case) can block
+                # a whole block with -inf.  Such a block contributes nothing, and
+                # skipping it also mirrors the bool path below.  This is only an
+                # optimisation: _attn_fwd starts m_i at a finite floor, so a
+                # partially blocked block (or a row that is fully blocked while
+                # its siblings are not) cannot turn -inf - -inf into NaN either.
+                if tl.max(mask_block) == float("-inf"):
+                    skip = True
         if not skip:
             k_mask = offs_n[None, :] < (kv_len - start_n)
             k = tl.load(K_ptrs, mask=k_mask)
@@ -108,7 +116,14 @@ def _attn_fwd(Q, K, V, Q_scale, K_scale, Out, mask, Lse,
     else:
         mask_ptrs = mask + (off_z * stride_maskz + off_h * stride_maskh) + offs_m[:, None] * stride_maskm + offs_n[None, :] * stride_maskn
 
-    m_i = tl.zeros([BLOCK_M], dtype=tl.float32) - float("inf")
+    # Start from a finite floor rather than -inf.  The additive mask is added
+    # straight into qk, so it can be -inf; a row whose whole block is blocked
+    # would then compute m_ij = -inf and qk - m_ij = -inf - -inf = NaN, which
+    # poisons the row even though every weight should be zero.  At -1e6 the
+    # subtraction stays finite and exp2(-inf - (-1e6)) is 0.  A finite floor is
+    # also below any real score, so an unblocked row sees alpha = exp2(-1e6 -
+    # max) = 0 exactly as it did with -inf, leaving its result unchanged.
+    m_i = tl.zeros([BLOCK_M], dtype=tl.float32) - 1.0e6
     l_i = tl.zeros([BLOCK_M], dtype=tl.float32) + 1.0
     acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
     

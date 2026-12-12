@@ -329,6 +329,41 @@ def test_triton_masked_routing():
         gfx10x._BACKEND = old
 
 
+@only_triton
+def test_triton_additive_mask_fully_blocked():
+    """An additive mask may contain -inf; a fully-blocked block must not NaN.
+
+    The kernel used to compute m_ij = -inf and then qk - m_ij = -inf - -inf,
+    poisoning the row.  Both a wholly-masked leading block and a single fully
+    blocked row (which a whole-block skip alone cannot handle) are checked.
+    """
+    if not HAS_TRITON:  # standalone run, where the decorator is a no-op
+        return
+    q, k, v = _qkv(1, 8, 512, 128)
+    old = gfx10x._BACKEND
+    gfx10x._BACKEND = "triton"
+    try:
+        mask = torch.zeros(512, 512, device="cuda", dtype=torch.float16)
+        mask[:, :256] = float("-inf")
+        got = sageattn(q, k, v, tensor_layout="HND", attn_mask=mask)
+        assert torch.isfinite(got).all(), "fully-masked leading blocks produced NaN"
+        assert rel(got, ref_attention(q, k, v, mask)) < 3e-2
+
+        # Every seventh key blocked plus one row blocked for every key: no block
+        # is wholly -inf, so the fix has to survive a per-row -inf as well.
+        mask2 = torch.zeros(512, 512, device="cuda", dtype=torch.float16)
+        mask2[:, ::7] = float("-inf")
+        mask2[7, :] = float("-inf")
+        got2 = sageattn(q, k, v, tensor_layout="HND", attn_mask=mask2)
+        assert torch.isfinite(got2).all(), "a fully-masked row produced NaN"
+        want2 = ref_attention(q, k, v, mask2)
+        keep = torch.arange(512, device="cuda") != 7
+        assert rel(got2[:, :, keep], want2[:, :, keep]) < 3e-2
+        assert torch.equal(got2[:, :, 7], torch.zeros_like(got2[:, :, 7]))
+    finally:
+        gfx10x._BACKEND = old
+
+
 def test_unsupported_head_dim_falls_back():
     q, k, v = _qkv(1, 4, 128, 192)
     got = sageattn(q, k, v, tensor_layout="HND")
